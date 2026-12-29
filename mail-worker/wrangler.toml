@@ -1,3 +1,4 @@
+# wavemate production config
 name = "cloud-mail"
 main = "src/index.js"
 compatibility_date = "2026-12-07"
@@ -6,14 +7,14 @@ keep_vars = true
 [observability]
 enabled = true
 
-#[[d1_databases]]
-#binding = "db"			# D1 binding name; do not change
-#database_name = ""		# D1 database name
-#database_id = ""		# D1 database id
+[[d1_databases]]
+binding = "db"			#d1数据库绑定名默认不可修改
+database_name = "wavemate"		#d1数据库名字
+database_id = "02e68b8e-9138-44c3-aa0b-b5752cf3bcbd"		#d1数据库id
 
-#[[kv_namespaces]]
-#binding = "kv"			# KV binding name; do not change
-#id = ""					# KV namespace id
+[[kv_namespaces]]
+binding = "kv"			#kv绑定名默认不可修改
+id = "d7d369715ed045d2bcc97e7120509023"					#kv数据库id
 
 #[[r2_buckets]]
 #binding = "r2"			# R2 binding name; do not change
