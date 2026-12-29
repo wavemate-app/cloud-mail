@@ -127,7 +127,7 @@
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item command="together">
-                    {{ $t(form.sendType === 'forward' ? 'forward' : 'send') }}
+                    {{ togetherSendLabel }}
                   </el-dropdown-item>
                   <el-dropdown-item command="divide">
                     {{ separateSendLabel }}
@@ -174,6 +174,7 @@ import {useEmailStore} from "@/store/email.js";
 import {fileToBase64, formatBytes} from "@/utils/file-utils.js";
 import {getIconByName} from "@/utils/icon-utils.js";
 import sendPercent from "@/components/send-percent/index.vue"
+import {escapeEmailText, sanitizeEmailHtml} from '@/utils/email-html.js'
 import {toOssDomain} from "@/utils/convert.js";
 import {formatDetailDate} from "@/utils/day.js";
 import {useSettingStore} from "@/store/setting.js";
@@ -247,12 +248,19 @@ const suggestSelectMap = { receive: mySelect, cc: ccSelectRef, bcc: bccSelectRef
 const suggestFieldMap = { receive: 'receiveEmail', cc: 'ccEmail', bcc: 'bccEmail' }
 
 const contacts = computed(() => writerStore.sendRecipientRecord.map(item => ({email: item})))
-const separateSendLabel = computed(() => t(form.sendType === 'forward' ? 'separateForward' : 'separateSend'))
-const sendButtonLabel = computed(() => {
-  if (form.manyType === 'divide') return separateSendLabel.value
+const togetherSendLabel = computed(() => {
   if (form.sendType === 'reply') return t('reply')
   if (form.sendType === 'forward') return t('forward')
   return t('send')
+})
+const separateSendLabel = computed(() => {
+  if (form.sendType === 'reply') return t('separateReply')
+  if (form.sendType === 'forward') return t('separateForward')
+  return t('separateSend')
+})
+const sendButtonLabel = computed(() => {
+  if (form.manyType === 'divide') return separateSendLabel.value
+  return togetherSendLabel.value
 })
 
 function clearCcBcc() {
@@ -446,7 +454,20 @@ function chooseFile() {
   }
 }
 
+function notifySendFailure({code, message}) {
+  ElNotification({
+    title: t('sendFailMsg'),
+    type: code === 403 ? 'warning' : 'error',
+    message: h('span', {style: 'color: teal'}, message),
+    position: 'bottom-right'
+  })
+}
+
 async function sendEmail() {
+  if (!userStore.canSendEmail) {
+    notifySendFailure({code: 403, message: t('noSendPermission')})
+    return
+  }
   hideEmptyCcBcc()
 
   if (form.receiveEmail.length === 0) {
@@ -540,12 +561,7 @@ async function sendEmail() {
     show.value = false
     resetForm();
   }).catch((e) => {
-    ElNotification({
-      title: t('sendFailMsg'),
-      type: e.code === 403 ? 'warning' : 'error',
-      message: h('span', {style: 'color: teal'}, e.message),
-      position: 'bottom-right'
-    })
+    notifySendFailure(e)
     if (e.code === 401) {
       localStorage.removeItem('token');
       router.replace('/login');
@@ -618,9 +634,7 @@ function openForward(email) {
   defValue.value = ''
 
   setTimeout(() => {
-    defValue.value = `
-      ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${email.text}</pre>`}
-    `
+    defValue.value = quotedBody(email)
     open()
 
     nextTick(() => {
@@ -655,11 +669,11 @@ function openReply(email) {
     <div></div>
     <div>
     <br>
-        ${formatDetailDate(email.createTime)} ${email.name} &lt${email.sendEmail}&gt ${t('wrote')}:
+        ${formatDetailDate(email.createTime)} ${escapeEmailText(email.name)} &lt;${escapeEmailText(email.sendEmail)}&gt; ${t('wrote')}:
     </div>
     <blockquote class="mceNonEditable" style="margin: 0 0 0 0.8ex;border-left: 1px solid rgb(204,204,204);padding-left: 1ex;">
-      <articl>
-          ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${email.text}</pre>`}
+      <article>
+          ${quotedBody(email)}
       </article>
     </blockquote>`
     open()
@@ -674,10 +688,12 @@ function openReply(email) {
 
 }
 
-function formatImage(content) {
-  content = content || '';
-  const domain = settingStore.settings.r2Domain;
-  return content.replace(/{{domain}}/g, toOssDomain(domain) + '/');
+function quotedBody(email) {
+  if (!email.content) {
+    return `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${escapeEmailText(email.text)}</pre>`
+  }
+  const domain = toOssDomain(settingStore.settings.r2Domain)
+  return sanitizeEmailHtml(email.content.replace(/{{domain}}/g, domain + '/'))
 }
 
 function open() {

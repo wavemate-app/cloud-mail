@@ -1,3 +1,4 @@
+import cache from './infra/cache';
 import app from './hono/webs';
 import { email } from './email/email';
 import userService from './service/user-service';
@@ -6,10 +7,23 @@ import emailService from './service/email-service';
 import r2Service from './service/r2-service';
 import oauthService from './service/oauth-service';
 import analysisService from './service/analysis-service';
+import { handleWsUpgrade } from './websocket/connect';
+import proxyService from './service/proxy-service';
+export { MailHub } from './websocket/hub'; // Durable Object 必须从 Worker 入口导出
 export default {
 	 async fetch(req, env, ctx) {
 
 		const url = new URL(req.url)
+
+		// WebSocket：浏览器连 /realtime，转到 MailHub Durable Object
+		if (url.pathname === '/realtime') {
+			return handleWsUpgrade(req, env);
+		}
+
+		// 邮件图片代理：验证邮件正文包含目标 URL 后，由 Worker 代拉图片。
+		if (url.pathname === '/proxy') {
+			return proxyService.fetchImage({ env }, url.searchParams);
+		}
 
 		if (url.pathname.startsWith('/api/')) {
 			url.pathname = url.pathname.replace('/api', '')
@@ -37,9 +51,9 @@ export default {
 			return;
 		}
 
+		await cache({ env }).clearExpired();
 		await verifyRecordService.clearRecord({ env })
 		await userService.resetDaySendCount({ env })
-		await emailService.completeReceiveAll({ env })
 		await emailService.autoClean({ env })
 		await analysisService.refreshEchartsCache({ env })
 		await oauthService.clearNoBindOathUser({ env })

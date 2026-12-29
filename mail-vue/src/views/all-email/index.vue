@@ -13,13 +13,16 @@
                  :time-sort="params.timeSort"
                  :item-height="65"
                  @jump="jumpContent"
+                 @refresh-success="onRefreshSuccess"
                  @right-search="rightSearch"
-                 :highlight-text="allEmailStore.searchParams.text"
+                 :search-params="allEmailStore.searchParams"
                  :type="'all-email'"
 
     >
       <template #first>
-        <Icon class="icon" icon="fluent:broom-sparkle-16-regular" width="22" height="22" @click="openBathDelete"/>
+        <ActionTip :label="t('clearEmail')">
+          <Icon class="icon" icon="fluent:broom-sparkle-16-regular" width="22" height="22" @click="openBathDelete"/>
+        </ActionTip>
       </template>
     </emailScroll>
     <el-dialog v-model="showBathDelete" :title="$t('clearEmail')" width="335"
@@ -51,9 +54,11 @@
 </template>
 
 <script setup>
+import ActionTip from '@/components/email-scroll/action-tip.vue'
+import {trimMailSearch} from '@/utils/mail-search.js'
 import {starAdd, starCancel} from "@/request/star.js";
 import emailScroll from "@/components/email-scroll/index.vue"
-import {defineOptions, reactive, ref, watch, onMounted} from "vue";
+import {defineOptions, reactive, ref, watch, onMounted, onBeforeUnmount} from "vue";
 import {useAllEmailStore} from "@/store/all-email.js";
 import {useEmailStore} from "@/store/email.js";
 import {
@@ -68,13 +73,12 @@ import {useI18n} from 'vue-i18n';
 import {toUtc} from "@/utils/day.js";
 import {sleep} from "@/utils/time-utils.js";
 import {useSettingStore} from "@/store/setting.js";
-import { useRoute } from 'vue-router'
+import {allEmailWs, isAutoRefreshEnabled} from "@/websocket/client.js";
 
 defineOptions({
   name: 'all-email'
 })
 
-const route = useRoute()
 const {t} = useI18n();
 const emailStore = useEmailStore();
 const allEmailStore = useAllEmailStore();
@@ -83,10 +87,32 @@ const clearTime = ref('')
 const sysEmailScroll = ref({})
 const showBathDelete = ref(false)
 const clearLoading = ref(false)
+let pullTimer = null
 
 onMounted(() => {
-  latest();
+  // 全部邮件实时：连共享 hub，含无人收件；重连后补拉
+  allEmailWs.start({
+    isEnabled: () => isAutoRefreshEnabled(settingStore.settings.autoRefresh),
+    onMessage: () => schedulePullLatest(),
+    onReconnect: () => schedulePullLatest(),
+  });
 })
+
+onBeforeUnmount(() => {
+  if (pullTimer) {
+    window.clearTimeout(pullTimer)
+    pullTimer = null
+  }
+  allEmailWs.stop()
+})
+
+watch(() => settingStore.settings.autoRefresh, () => {
+  allEmailWs.sync()
+})
+
+function onRefreshSuccess() {
+  allEmailWs.retryNow()
+}
 
 const params = reactive({
   timeSort: 0,
@@ -169,9 +195,9 @@ function batchDelete() {
 }
 
 function rightSearch(type, value) {
-  const typeMap = {name: 'sender', user: 'user', account: 'account'}
+  const typeMap = {name: 'sender', user: 'user', account: 'account', subject: 'subject'}
   allEmailStore.setSearchParams({
-    text: value || '',
+    text: trimMailSearch(value),
     type: typeMap[type] || 'subject',
     startDate: '',
     endDate: '',
@@ -179,7 +205,7 @@ function rightSearch(type, value) {
 }
 
 function jumpContent(email) {
-  emailStore.contentData.email = emailStore.toContentEmail(email)
+  emailStore.contentData.email = { ...email }
   emailStore.contentData.delType = 'physics'
   emailStore.contentData.showStar = false
   emailStore.contentData.showReply = false
@@ -189,77 +215,69 @@ function jumpContent(email) {
 
 function getEmailList(emailId, size) {
   const search = allEmailStore.searchParams
-  return emailStore.fetchList(full => allEmailList({
+  return allEmailList({
     emailId,
     size,
-    full,
     timeSort: params.timeSort,
     type: search.status || 'all',
     text: search.text,
     searchType: search.type,
     startDate: search.startDate,
     endDate: search.endDate,
-  }))
+  })
 }
 
-async function latest() {
+// 短时间多条推送合并成一次补拉。
+function schedulePullLatest() {
+  if (pullTimer) {
+    window.clearTimeout(pullTimer)
+  }
+  pullTimer = window.setTimeout(() => {
+    pullTimer = null
+    void pullLatest()
+  }, 150)
+}
 
-  while (true) {
+// 按当前列表最新 id 拉取之后的新邮件并插入。
+async function pullLatest() {
+  const latestId = sysEmailScroll.value.latestEmail?.emailId
 
-    let autoRefresh = settingStore.settings.autoRefresh;
+  if (!latestId && latestId !== 0) {
+    return
+  }
 
-    await sleep(autoRefresh > 1 ? autoRefresh * 1000 : 3000);
+  if (sysEmailScroll.value.firstLoad) {
+    return
+  }
 
-    const latestId = sysEmailScroll.value.latestEmail?.emailId
+  const search = allEmailStore.searchParams
+  if (search.text || search.startDate || search.endDate || (search.status && search.status !== 'all' && search.status !== 'receive')) {
+    return
+  }
 
-    if (autoRefresh < 2) {
-      continue
+  try {
+    const curTimeSort = params.timeSort
+    const curStatus = search.status
+    const list = await allEmailLatest(latestId)
+
+    if (list.length === 0) {
+      return
     }
 
-    if (!latestId && latestId !== 0) {
-      continue
+    if (params.timeSort !== curTimeSort || allEmailStore.searchParams.status !== curStatus) {
+      return
     }
 
-    if (route.name !== 'all-email') {
-      continue
+    for (let email of list) {
+      sysEmailScroll.value.addItem(email)
+      await sleep(50)
     }
-
-
-    const search = allEmailStore.searchParams
-    if (search.text || search.startDate || search.endDate || (search.status && search.status !== 'all' && search.status !== 'receive')) {
-      continue
+  } catch (e) {
+    if (e.code === 401 || e.code === 403) {
+      settingStore.settings.autoRefresh = 1;
+      allEmailWs.sync();
     }
-
-    try {
-
-      const curTimeSort = params.timeSort
-      const curStatus = search.status
-      let list = await allEmailLatest(latestId)
-
-      if (list.length === 0) {
-        continue
-      }
-
-      if (params.timeSort !== curTimeSort || allEmailStore.searchParams.status !== curStatus) {
-        continue
-      }
-
-      emailStore.applyFullList(list)
-
-      for (let email of list) {
-
-        sysEmailScroll.value.addItem(email)
-        await sleep(50)
-
-      }
-
-    } catch (e) {
-      if (e.code === 401 || e.code === 403) {
-        settingStore.settings.autoRefresh = 0;
-      }
-      console.error(e)
-    }
-
+    console.error(e)
   }
 }
 
